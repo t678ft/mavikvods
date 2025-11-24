@@ -1,0 +1,123 @@
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse, JSONResponse
+import requests
+import subprocess
+
+app = FastAPI()
+
+CLIENT_ID = "m7kjto6gwgzhixyyp9422mcg3j2p3d"
+CLIENT_SECRET = "gbi5xtvwg8yzt5qfwf025rl6wloqy8"
+
+
+# ====== Получение OAuth токена ======
+def get_oauth_token():
+    url = "https://id.twitch.tv/oauth2/token"
+    data = {
+        "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET,
+        "grant_type": "client_credentials"
+    }
+    return requests.post(url, data=data).json()["access_token"]
+
+
+# ====== Получение user_id ======
+@app.get("/api/get_vods")
+def get_vods(user: str):
+    token = get_oauth_token()
+    headers = {
+        "Client-ID": CLIENT_ID,
+        "Authorization": f"Bearer {token}"
+    }
+
+    # Получаем user_id
+    user_data = requests.get(
+        f"https://api.twitch.tv/helix/users?login={user}",
+        headers=headers
+    ).json()
+
+    if not user_data.get("data"):
+        return JSONResponse({"success": False, "error": "User not found"})
+
+    user_id = user_data["data"][0]["id"]
+
+    # Получаем VOD
+    vod_data = requests.get(
+        f"https://api.twitch.tv/helix/videos?user_id={user_id}&first=5&type=archive",
+        headers=headers
+    ).json()
+
+    return JSONResponse({"success": True, "vods": vod_data["data"]})
+
+
+# ====== Получение m3u8 через GraphQL ======
+@app.get("/api/get_m3u8")
+def get_m3u8(vod_id: str):
+    token = get_oauth_token()
+
+    payload = [{
+        "operationName": "PlaybackAccessToken",
+        "extensions": {
+            "persistedQuery": {
+                "version": 1,
+                "sha256Hash":
+                "0828119dedb9b6d6abd0e1c3c49a39c3c7233c7b3c66e4b4a23cdb76f3ce2f6a"
+            }
+        },
+        "variables": {
+            "isLive": False,
+            "login": "",
+            "vodID": vod_id,
+            "playerType": "site"
+        }
+    }]
+
+    headers = {
+        "Client-ID": CLIENT_ID,
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json"
+    }
+
+    gql = requests.post("https://gql.twitch.tv/gql", json=payload, headers=headers).json()
+
+    try:
+        value_raw = gql[0]["data"]["videoPlaybackAccessToken"]["value"]
+        sig = gql[0]["data"]["videoPlaybackAccessToken"]["signature"]
+    except:
+        return JSONResponse({"success": False, "error": "Failed to fetch token"})
+
+    token_val = value_raw.replace('"', '\\"')
+
+    # Итоговый m3u8
+    m3u8 = (
+        f"https://usher.ttvnw.net/vod/{vod_id}.m3u8?"
+        f"allow_source=true&sig={sig}&token={token_val}"
+    )
+
+    return JSONResponse({"success": True, "m3u8": m3u8})
+
+
+# ====== Стримовое скачивание VOD ======
+@app.get("/api/download")
+def download_vod(m3u8: str, title: str):
+
+    # Безопасное имя
+    safe_title = "".join(c if c.isalnum() else "_" for c in title) + ".mp4"
+
+    # Команда ffmpeg
+    cmd = [
+        "ffmpeg",
+        "-i", m3u8,
+        "-c", "copy",
+        "-f", "mp4",
+        "pipe:1"     # выводим видео в stdout
+    ]
+
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+
+    return StreamingResponse(
+        process.stdout,
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_title}"'
+        }
+    )
